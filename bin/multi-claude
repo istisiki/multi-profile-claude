@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+# multi-claude — run multiple isolated Claude accounts (Desktop + Code) on one Mac.
+#
+# This tool NEVER modifies your existing default Claude install. New profiles
+# live in their own directories alongside it; your current account and login
+# stay exactly as they are.
+
+set -euo pipefail
+
+VERSION="0.1.0"
+
+# Resolve our real location even when invoked through a symlink on PATH, so we
+# can find the lib/ directory.
+_src="${BASH_SOURCE[0]}"
+while [ -h "$_src" ]; do
+  _dir=$(cd -P "$(dirname "$_src")" && pwd)
+  _src=$(readlink "$_src")
+  [ "${_src#/}" = "$_src" ] && _src="$_dir/$_src"
+done
+ROOT=$(cd -P "$(dirname "$_src")/.." && pwd)
+
+# shellcheck source=lib/common.sh
+. "$ROOT/lib/common.sh"
+# shellcheck source=lib/registry.sh
+. "$ROOT/lib/registry.sh"
+# shellcheck source=lib/code.sh
+. "$ROOT/lib/code.sh"
+# shellcheck source=lib/desktop.sh
+. "$ROOT/lib/desktop.sh"
+
+usage() {
+  cat <<EOF
+multi-claude v$VERSION — multiple isolated Claude accounts on one Mac
+
+USAGE
+  multi-claude <command> [options]
+
+COMMANDS
+  add <name>        Create a new isolated profile (Desktop + Code)
+                      --code-only / --desktop-only
+                      --no-seed         don't copy config from ~/.claude
+  list              List configured profiles
+  status            Health-check configured profiles
+  remove <name>     Remove a profile (data kept unless you confirm deletion)
+  backup            Back up your existing ~/.claude and ~/.zshrc, just in case
+  help | version
+
+Your existing default Claude account is never touched. New Code profiles get a
+'claude-<name>' shell alias; new Desktop profiles get a clickable launcher app.
+EOF
+}
+
+# ---- add ------------------------------------------------------------------
+
+cmd_add() {
+  local name="" code_only="" desktop_only="" seed="yes"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --code-only)    code_only="yes" ;;
+      --desktop-only) desktop_only="yes" ;;
+      --no-seed)      seed="no" ;;
+      -*) err "Unknown option: $1"; return 1 ;;
+      *)  [ -z "$name" ] && name="$1" || { err "Unexpected argument: $1"; return 1; } ;;
+    esac
+    shift
+  done
+
+  header "Add a Claude profile"
+  [ -z "$name" ] && { printf 'Profile name (e.g. work, personal, client-acme): ' > /dev/tty; read -r name < /dev/tty; }
+  name=$(sanitize_name "$name")
+  [ -z "$name" ] && { err "Name cannot be empty (letters, numbers, hyphens)."; return 1; }
+  reg_exists "$name" && { err "Profile \"$name\" already exists."; return 1; }
+
+  local want_code="yes" want_desktop="yes"
+  [ "$code_only" = "yes" ] && want_desktop="no"
+  [ "$desktop_only" = "yes" ] && want_code="no"
+
+  local code_dir="" code_alias="" desktop_data="" app_path="" claude_app=""
+
+  # ---- Code ----
+  if [ "$want_code" = "yes" ]; then
+    code_dir="$HOME/.claude-$name"
+    code_alias="claude-$name"
+  fi
+
+  # ---- Desktop ----
+  if [ "$want_desktop" = "yes" ]; then
+    if claude_app=$(find_claude_app); then
+      desktop_data=$(default_desktop_data_for "$name")
+      app_path=$(default_app_path_for "$name")
+    else
+      warn "Claude.app not found in /Applications or ~/Applications — skipping Desktop setup."
+      want_desktop="no"
+    fi
+  fi
+
+  # ---- Plan + confirm ----
+  step "Review"
+  printf '  Profile: %s\n' "$name"
+  if [ "$want_desktop" = "yes" ]; then
+    printf '  Desktop data:    %s\n' "$(tildify "$desktop_data")"
+    printf '  Desktop launcher: %s\n' "$(tildify "$app_path")"
+  fi
+  if [ "$want_code" = "yes" ]; then
+    printf '  Code config:     %s\n' "$(tildify "$code_dir")"
+    printf '  Code alias:      %s\n' "$code_alias"
+    printf '  Seed config from ~/.claude: %s\n' "$seed"
+  fi
+  printf '\n'
+  confirm "Apply this configuration?" Y || { warn "Cancelled. Nothing was changed."; return 0; }
+
+  # ---- Execute ----
+  if [ "$want_desktop" = "yes" ]; then
+    setup_desktop "$name" "$desktop_data" "$app_path" "$claude_app" "yes"
+  fi
+
+  if [ "$want_code" = "yes" ]; then
+    step "Creating Claude Code profile \"$name\""
+    local rc rcres
+    set +e; ensure_code_dir "$code_dir" "$seed"; rcres=$?; set -e
+    case "$rcres" in
+      0) [ "$seed" = "yes" ] && ok "Config folder created, config seeded from ~/.claude (login not copied)." || ok "Config folder created (empty)." ;;
+      2) warn "Config folder already existed; left untouched: $(tildify "$code_dir")" ;;
+      *) err "Could not create config folder."; return 1 ;;
+    esac
+    rc=$(add_code_alias "$code_alias" "$code_dir")
+    ok "Alias \"$code_alias\" added to $(tildify "$rc")."
+  fi
+
+  reg_add "$name" \
+    "$([ "$want_desktop" = yes ] && [ "$want_code" = yes ] && echo both || { [ "$want_desktop" = yes ] && echo desktop || echo code; })" \
+    "$code_dir" "$code_alias" "$desktop_data" "$app_path" "$claude_app"
+
+  # ---- Next steps ----
+  printf '\n'; ok "Profile \"$name\" is ready."
+  if [ "$want_desktop" = "yes" ]; then
+    step "Sign in to Claude Desktop"
+    info "Quit any open Claude window first (Cmd+Q), then launch the new profile:"
+    printf '    open "%s"\n' "$app_path"
+    info "Sign in with the account for this profile. Both can then run at once."
+  fi
+  if [ "$want_code" = "yes" ]; then
+    step "Activate the Code alias"
+    info "Reload your shell:  source $(tildify "$(rc_path)")"
+    info "Then launch with:   $code_alias   (run /login on first use)"
+  fi
+}
+
+# ---- list -----------------------------------------------------------------
+
+cmd_list() {
+  header "Claude profiles"
+  local names; names=$(reg_list)
+  if [ -z "$names" ]; then
+    info "No profiles yet. Create one with: multi-claude add <name>"
+    return 0
+  fi
+  local n
+  while IFS= read -r n; do
+    printf '  %s (%s)\n' "$n" "$(reg_get "$n" type)"
+    [ -n "$(reg_get "$n" desktop_data)" ] && printf '    Desktop data:     %s\n' "$(tildify "$(reg_get "$n" desktop_data)")"
+    [ -n "$(reg_get "$n" desktop_app)" ]  && printf '    Desktop launcher: %s\n' "$(tildify "$(reg_get "$n" desktop_app)")"
+    [ -n "$(reg_get "$n" code_dir)" ]     && printf '    Code config:      %s\n' "$(tildify "$(reg_get "$n" code_dir)")"
+    [ -n "$(reg_get "$n" code_alias)" ]   && printf '    Code alias:       %s\n' "$(reg_get "$n" code_alias)"
+    printf '\n'
+  done <<< "$names"
+}
+
+# ---- status ---------------------------------------------------------------
+
+cmd_status() {
+  header "Claude profiles status"
+  local names; names=$(reg_list)
+  [ -z "$names" ] && { info "No profiles configured."; return 0; }
+  local n issues mark
+  local aliases; aliases=$(list_managed_aliases)
+  while IFS= read -r n; do
+    printf '  %s (%s)\n' "$n" "$(reg_get "$n" type)"
+    issues=0
+    local dd ap cd al
+    dd=$(reg_get "$n" desktop_data); ap=$(reg_get "$n" desktop_app)
+    cd=$(reg_get "$n" code_dir);     al=$(reg_get "$n" code_alias)
+    if [ -n "$dd" ]; then
+      [ -d "$dd" ] && mark="✓" || { mark="✗"; issues=$((issues+1)); }; printf '    %s Desktop data: %s\n' "$mark" "$(tildify "$dd")"
+      [ -e "$ap" ] && mark="✓" || { mark="✗"; issues=$((issues+1)); }; printf '    %s Launcher app: %s\n' "$mark" "$(tildify "$ap")"
+    fi
+    if [ -n "$cd" ]; then
+      [ -d "$cd" ] && mark="✓" || { mark="✗"; issues=$((issues+1)); }; printf '    %s Code config: %s\n' "$mark" "$(tildify "$cd")"
+      printf '%s\n' "$aliases" | grep -q "^alias $al=\|^function $al;" && mark="✓" || { mark="✗"; issues=$((issues+1)); }; printf '    %s Code alias "%s"\n' "$mark" "$al"
+    fi
+    [ "$issues" -eq 0 ] && ok "    All checks passed." || warn "    $issues issue(s) detected."
+    printf '\n'
+  done <<< "$names"
+}
+
+# ---- remove ---------------------------------------------------------------
+
+cmd_remove() {
+  local name="${1:-}"
+  header "Remove a Claude profile"
+  [ -z "$name" ] && { printf 'Profile to remove: ' > /dev/tty; read -r name < /dev/tty; }
+  name=$(sanitize_name "$name")
+  reg_exists "$name" || { err "Profile \"$name\" not found."; return 1; }
+
+  info "This removes the launcher .app, the shell alias, and the registry entry."
+  info "Data folders are KEPT unless you confirm deletion separately."
+  confirm "Remove profile \"$name\"?" N || { warn "Cancelled."; return 0; }
+
+  local ap dd cd al
+  ap=$(reg_get "$name" desktop_app); dd=$(reg_get "$name" desktop_data)
+  cd=$(reg_get "$name" code_dir);    al=$(reg_get "$name" code_alias)
+
+  if [ -n "$ap" ] && [ -e "$ap" ]; then rm -rf "$ap" && ok "Deleted launcher $(tildify "$ap")."; fi
+  if [ -n "$al" ]; then remove_code_alias "$al" > /dev/null; ok "Removed alias \"$al\"."; fi
+
+  if [ -n "$dd" ] && [ -d "$dd" ] && assert_not_default "$dd" 2>/dev/null; then
+    if confirm "Also delete Desktop data folder ($(tildify "$dd"))? Permanent." N; then
+      rm -rf "$dd" && ok "Deleted $(tildify "$dd")."
+    fi
+  fi
+  if [ -n "$cd" ] && [ -d "$cd" ] && assert_not_default "$cd" 2>/dev/null; then
+    if confirm "Also delete Code config folder ($(tildify "$cd"))? Permanent." N; then
+      rm -rf "$cd" && ok "Deleted $(tildify "$cd")."
+    fi
+  fi
+
+  reg_remove "$name"
+  ok "Profile \"$name\" removed."
+}
+
+# ---- backup ---------------------------------------------------------------
+
+cmd_backup() {
+  header "Back up your existing Claude account"
+  local dest="$HOME/multi-claude-backups" ts
+  ts=$(date +%Y%m%d-%H%M%S)
+  mkdir -p "$dest"
+  if [ -d "$DEFAULT_CODE_DIR" ]; then
+    info "Archiving ~/.claude (this can take a moment)…"
+    tar czf "$dest/claude-code-$ts.tar.gz" -C "$HOME" .claude
+    ok "Saved $(tildify "$dest/claude-code-$ts.tar.gz")"
+  fi
+  local rc; rc=$(rc_path)
+  if [ -f "$rc" ]; then cp "$rc" "$dest/$(basename "$rc")-$ts"; ok "Saved $(tildify "$dest/$(basename "$rc")-$ts")"; fi
+  info "Desktop data ($(tildify "$DEFAULT_DESKTOP_DATA")) can be large; back it up via Finder/Time Machine if you want a copy."
+}
+
+# ---- dispatch -------------------------------------------------------------
+
+main() {
+  local cmd="${1:-help}"; shift || true
+  case "$cmd" in
+    add)            cmd_add "$@" ;;
+    list)           cmd_list "$@" ;;
+    status)         cmd_status "$@" ;;
+    remove|rm)      cmd_remove "$@" ;;
+    backup)         cmd_backup "$@" ;;
+    version|-v|--version) printf '%s\n' "$VERSION" ;;
+    help|-h|--help) usage ;;
+    *) err "Unknown command: $cmd"; printf '\n'; usage; exit 1 ;;
+  esac
+}
+
+main "$@"
